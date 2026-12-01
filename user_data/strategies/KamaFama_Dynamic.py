@@ -13,6 +13,7 @@ from contextlib import contextmanager
 from math import isfinite, nextafter, inf
 from pathlib import Path
 from threading import RLock
+from types import SimpleNamespace
 from concurrent.futures import Future
 from queue import Queue, Empty
 
@@ -187,10 +188,64 @@ class KamaFama_Dynamic(IStrategy):
                 resolved_targets=plan.get('exit_points', []),
             )
         result['candle_rules'] = describe_rules(plan)
+        if plan.get('exit_points'):
+            try:
+                result['tp_preview'] = self._preview_tp_exits(plan, result, trade)
+            except Exception as error:
+                logger.warning('TP preview unavailable (%s)', type(error).__name__)
+                result['tp_preview'] = '止盈试算暂不可用，请重新预览。'
         if trade and trade.has_open_orders:
             result['reasons'].append('该币种有未完成订单，实际入场前须先核实或撤单')
             result['allowed'] = False
         return result
+
+    def _preview_tp_exits(self, plan, row, trade):
+        if not row['risk_complete'] or (trade and trade.has_open_orders):
+            return '止盈试算暂不可用，请在挂单和持仓数量确认后重新预览。'
+        # A completed entry or addition starts TP accounting on the entire new position.
+        added = FtPrecise(row['amount'])
+        amount = added + FtPrecise(trade.amount if trade else 0)
+        stake = added * FtPrecise(row['reference_price']) / FtPrecise(row['leverage'])
+        projected = SimpleNamespace(
+            pair=row['pair'],
+            leverage=row['leverage'],
+            exchange=getattr(trade, 'exchange', None),
+            amount=float(amount),
+            stake_amount=float(stake) + (trade.stake_amount if trade else 0),
+        )
+        targets = self._ordered_targets(plan, row['direction'] == 'short')
+        unit = projected.pair.split('/')[0]
+        stages = []
+        state = {}
+        for stage, price in enumerate(targets, 1):
+            requested = projected.amount
+            if stage < len(targets):
+                requested = self._tranche_target(projected, state, stage, len(targets))
+            quantity, reason = self.exit_decision(projected, price, requested)
+            if not reason and self._exit_stake(projected, quantity) is None:
+                quantity, reason = self.exit_decision(projected, price, projected.amount)
+                reason = reason or 'quantity_roundtrip'
+            if quantity is None:
+                stages.append(f'TP{stage} 整仓也无法平仓（交易规则限制）')
+                break
+            if reason:
+                if reason == 'quantity_zero':
+                    detail = '本档数量取整为零'
+                elif reason.startswith('remainder_'):
+                    detail = '余仓低于门槛或不符合交易规则'
+                else:
+                    detail = '本档数量、精度或金额不符合交易规则'
+                stages.append(f'TP{stage} {detail}，预计全平 {quantity:g} {unit}')
+                break
+            stages.append(f'TP{stage} 平 {quantity:g} {unit}')
+            remaining = FtPrecise(projected.amount) - FtPrecise(quantity)
+            projected.stake_amount = float(
+                FtPrecise(projected.stake_amount) * remaining / FtPrecise(projected.amount)
+            )
+            projected.amount = float(remaining)
+        else:
+            stages.append(f'预计可按计划完成 {len(targets)} 档止盈。')
+        return '止盈试算（按入场足额成交、依次到价估算）\n' + '\n'.join(stages)
 
     @contextmanager
     def risk_request(self, ref):
@@ -560,10 +615,12 @@ class KamaFama_Dynamic(IStrategy):
                     break
 
     @staticmethod
-    def _targets(plan, trade):
-        targets = sorted(
-            set(float(p) for p in plan.get('exit_points', []) if p), reverse=trade.is_short
-        )[:3]
+    def _ordered_targets(plan, is_short):
+        return sorted(set(float(p) for p in plan.get('exit_points', []) if p), reverse=is_short)[:3]
+
+    @classmethod
+    def _targets(cls, plan, trade):
+        targets = cls._ordered_targets(plan, trade.is_short)
         extension = (trade.get_custom_data('assistant_execution', default={}) or {}).get(
             'extension'
         )
@@ -974,9 +1031,20 @@ class KamaFama_Dynamic(IStrategy):
                 return None
             self.mark_full_exit_attempt(trade, current_time)
             return -trade.stake_amount, 'manual_minimum_full_exit'
-        amount = quantity
-        # Use the native core's string arithmetic for the inverse, then verify
-        # its actual roundtrip before returning a stake-based reduction.
+        stake = self._exit_stake(trade, quantity)
+        if stake is None:
+            quantity, full_reason = self.exit_decision(trade, rate, trade.amount)
+            self.request_full_exit(
+                trade, full_reason or 'quantity_roundtrip', blocked=quantity is None
+            )
+            if quantity is None:
+                return None
+            self.mark_full_exit_attempt(trade, current_time)
+            return -trade.stake_amount, 'manual_minimum_full_exit'
+        return -stake, f"manual_{'short' if trade.is_short else 'long'}_tp{stage + 1}"
+
+    def _exit_stake(self, trade, amount):
+        # Verify the stake reduction roundtrips to the requested native quantity.
         stake = min(
             trade.stake_amount,
             nextafter(
@@ -988,16 +1056,7 @@ class KamaFama_Dynamic(IStrategy):
             trade.pair,
             abs(float(FtPrecise(-stake) * FtPrecise(trade.amount) / FtPrecise(trade.stake_amount))),
         )
-        if roundtrip != amount:
-            quantity, full_reason = self.exit_decision(trade, rate, trade.amount)
-            self.request_full_exit(
-                trade, full_reason or 'quantity_roundtrip', blocked=quantity is None
-            )
-            if quantity is None:
-                return None
-            self.mark_full_exit_attempt(trade, current_time)
-            return -trade.stake_amount, 'manual_minimum_full_exit'
-        return -stake, f"manual_{'short' if trade.is_short else 'long'}_tp{stage + 1}"
+        return stake if roundtrip == amount else None
 
     def order_filled(self, pair, trade, order, current_time, **kwargs):
         filled = float(order.filled or 0)

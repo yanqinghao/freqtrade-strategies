@@ -59,6 +59,7 @@ class UnitTargetLifecycleTests(unittest.TestCase):
         self.assertTrue(result['allowed'])
         self.assertEqual(result['stop_price'], 98.2)
         self.assertEqual(result['resolved_targets'], [101.21, 102.21, 103.21])
+        self.assertIn('预计可按计划完成 3 档止盈', result['tp_preview'])
         self.assertAlmostEqual(result['estimated_loss'], 1.9982)
         self.assertEqual(self.strategy.manual_open, before)
         self.assertEqual(self.strategy.entry_requests.recent(), [])

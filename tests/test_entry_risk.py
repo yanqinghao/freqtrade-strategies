@@ -239,6 +239,9 @@ class EntryRiskTests(unittest.TestCase):
         request = {**self.request, 'entry_price': 110, 'exit_points': [125, 135]}
         result = self.bot._preview_entry(request)
         self.assertIn('estimated_loss', result)
+        # Add 1.818 BTC to the existing 2 BTC, then halve the combined quantity.
+        self.assertIn('TP1 平 1.909 BTC', result['tp_preview'])
+        self.assertIn('TP2 平 1.909 BTC', result['tp_preview'])
         self.assertEqual(Path(self.strategy.state_file).read_bytes(), content)
         self.assertEqual(self.strategy._execution(trade), before)
         self.assertFalse(self.strategy.entry_requests.path.exists())
@@ -263,8 +266,38 @@ class EntryRiskTests(unittest.TestCase):
         self.assertEqual(len(sent), 1)
         self.assertIn('未下单', sent[0])
         self.assertIn('6.197', sent[0])
+        self.assertNotIn('止盈试算', sent[0])
         self.assertFalse(self.strategy.entry_requests.path.exists())
         self.assertFalse(Path(self.strategy.state_file).exists())
+
+    def test_preview_tp_quantities_and_first_fallback_are_advisory(self):
+        self.prepare()
+        self.strategy.config['exchange'] = {'name': 'binance'}
+        self.exchange.markets[self.request['pair']]['limits']['cost']['min'] = 100
+        request = self.module.parse_entry(
+            ['BTC', '13', '20', 'price=61700', 'sl=62800', 'tp=58900,61000,60550'], 'short'
+        )
+        for margin, floor, expected in (
+            (13, 0, ['TP1 平 0.001 BTC', 'TP2 平 0.001 BTC', 'TP3 平 0.002 BTC']),
+            (10, 0, ['TP1', '取整为零', '预计全平 0.003 BTC']),
+            (13, 130, ['TP1 平 0.001 BTC', 'TP2', '余仓', '预计全平 0.003 BTC']),
+        ):
+            with self.subTest(margin=margin, floor=floor):
+                self.exchange.remaining_floor = floor
+                row = self.bot._preview_entry({**request, 'size': margin})
+                self.assertTrue(row['allowed'])
+                text = self.bot._format_risk_preview(row)
+                for phrase in expected:
+                    self.assertIn(phrase, text)
+                if floor or margin == 10:
+                    self.assertNotIn('TP3 平', text)
+
+    def test_tp_preview_reports_when_even_full_close_is_too_small(self):
+        self.prepare()
+        self.exchange.markets[self.request['pair']]['limits']['amount']['min'] = 3
+        row = self.bot._preview_entry({**self.request, 'exit_points': [110]})
+        self.assertTrue(row['allowed'])
+        self.assertIn('整仓也无法平仓', self.bot._format_risk_preview(row))
 
     def test_terminal_unaccounted_fill_cannot_be_reported_as_complete_low_risk(self):
         self.prepare()

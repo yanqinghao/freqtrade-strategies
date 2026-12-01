@@ -537,6 +537,8 @@ class Telegram(WatchPanelMixin, OrderPanelMixin, UpstreamTelegram):
                 + ', '.join(f'{v:g}' for v in row.get('resolved_targets', []))
                 + '\n'
             )
+        if row.get('tp_preview'):
+            text += row['tp_preview'] + '\n'
         limits = row['limits']
         if limits:
             stop_loss_cap = limits['max_stop_loss_usdt']
